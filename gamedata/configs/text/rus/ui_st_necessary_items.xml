@@ -12,4 +12,31 @@
 	<string id="st_necessary_items_unmark_item">
 		<text>Не считать предмет нужным</text>
 	</string>
+	<string id="st_necessary_items_load">
+		<text>Нужный запас</text>
+	</string>
+	<string id="st_necessary_items_load_value">
+		<text>Нужный запас (%d)</text>
+	</string>
+	<string id="st_necessary_items_load_title">
+		<text>Нужный запас</text>
+	</string>
+	<string id="st_necessary_items_load_hint_items">
+		<text>Оставлять не меньше (шт., при себе: %d)</text>
+	</string>
+	<string id="st_necessary_items_load_hint_uses">
+		<text>Оставлять не меньше (прим., при себе: %d)</text>
+	</string>
+	<string id="st_necessary_items_load_hint_rounds">
+		<text>Оставлять не меньше (патр., при себе: %d)</text>
+	</string>
+	<string id="st_necessary_items_load_ok">
+		<text>Задать</text>
+	</string>
+	<string id="st_necessary_items_load_clear">
+		<text>Сбросить</text>
+	</string>
+	<string id="st_necessary_items_load_cancel">
+		<text>Отмена</text>
+	</string>
 </string_table>

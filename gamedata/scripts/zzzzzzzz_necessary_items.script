@@ -1,9 +1,15 @@
 -- Necessary Items
--- Section and item marks that protect items from bulk and automatic outgoing
--- actions. A necessary mark never participates in inventory sorting.
+-- Section marks, consumable load quotas, and item marks that protect items from
+-- bulk and automatic outgoing actions. A necessary mark never participates in
+-- inventory sorting.
 
-local BUILD = "d2026.11.13.1"
+local BUILD = "d2026.12.28.1"
 local SAVE_KEY = "gamma_necessary_item_sections"
+-- Consumable load quotas: necessary_loads[section] = minimum exact units
+-- (items, remaining uses, or rounds) to keep on the actor.
+local LOAD_SAVE_KEY = "gamma_necessary_item_loads"
+local MAX_LOAD = 999999
+local FAST_TRANSFER_BATCH = 10
 -- Item marks: necessary_ids[id] = section. Parked marks belong to parts held
 -- by a host (a gun, a suit, a stash box, a packed artefact):
 -- parked[host_id][slot] = section.
@@ -23,9 +29,10 @@ local TAB_WIDTH = 10.67
 local TAB_HEIGHT = 3.56
 local TAB_NUDGE = 1.42
 -- Where a tab clears its neighbours, in UI units: just past the right edge of
--- the stack counter (16, utils_16.xml's <cnt>) and just below an artefact's
--- condition readout (about 12.4).
+-- the stack counter (16, utils_16.xml's <cnt>; 19 on 4:3, utils.xml's <cnt>)
+-- and just below an artefact's condition readout (about 12.4).
 local TAB_PAST_COUNTER_X = 16.55
+local TAB_PAST_COUNTER_X_43 = 19.55
 local TAB_BELOW_READOUT_Y = 13.5
 -- The lists SortingPlus marks. Equipment, belt and quick slots do not refresh
 -- when a mark changes, and the weapon slots draw layers rotated.
@@ -44,21 +51,55 @@ local TAB_TEXTURE = {
 }
 
 local necessary_sections = {}
+local necessary_loads = {}
 local necessary_ids = {}
 local parked = {}
+-- Necessary Load internals are split into three cohesive tables (policy, UI,
+-- and bulk guards) to keep responsibilities clear while staying well below
+-- LuaJIT's 200 chunk-local limit.
+local load_policy = {
+	kinds = {
+		i_food = true, i_drink = true, i_medical = true,
+		i_mutant_cooked = true, i_mutant_raw = true, i_mutant_part = true,
+		i_repair = true, i_part = true, i_upgrade = true, i_misc = true,
+	},
+	ammo_classes = {AMMO = true, AMMO_S = true, S_VOG25 = true, S_M209 = true, S_OG7B = true},
+	grenade_classes = {G_F1 = true, G_F1_S = true, G_RGD5_S = true},
+	excluded = {
+		itm_sleepbag = true, itm_tent = true, itm_tent_bag = true,
+		compression_bag = true, itm_campfire = true,
+		cash = true, roubles = true, tch_money = true, itm_deployable_mgun = true,
+	},
+	excluded_classes = {WP_BINOC = true, EQ_BAKPK = true, II_EXPLO = true, G_FAKE = true, G_RPG7 = true},
+	excluded_actions = {
+		["mag_pouches.install_pouch"] = true,
+		["speed_loaders.install_loader"] = true,
+		["itms_manager.use_arty_container"] = true,
+	},
+	extra = {
+		matches = true, bolts_pack = true,
+		explo_balon_gas_empty = true, explo_jerrycan_fuel_empty = true, explo_metalcan_powder = true,
+	},
+	scope_cache = nil,
+}
+local load_ui = {dialog_defined = false}
+local load_guard = {stack_outgoing = false}
 -- Carry hooks may add a check per slot: check(host_id, section, se_host)
 -- returns false when the host's own record no longer holds that part.
 local parked_checks = {}
--- Not saved: pending_mags, pending_returns and disassembling.
+-- Not saved: pending_mags, pending_returns, disassembling and scope caches.
 -- A retooled magazine's mark until Mags makes the new magazine's record.
 local pending_mags = {}
--- Weapon parts expected back after their call has ended: {section, deadline}.
+-- Weapon parts expected back after their call has ended: {section, deadline, owner}.
 local pending_returns = {}
--- Guns being disassembled: id = the time by which the gun is released.
+-- Non-actor registered objects awaiting their parent_id assignment on the next tick.
+local registered_returns = {}
+-- Guns being disassembled: id = {deadline, owner}.
 local disassembling = {}
 -- Open guard scopes: Put All and SortJunkTrade are bulk, a Move All a stack.
 local move_depth = {bulk = 0, stack = 0}
 local initialized = false
+GUI = nil
 
 -- Carry capabilities, each set from its integration's install result. Mark
 -- Item is offered on a kind of item only while its flags are.
@@ -141,8 +182,30 @@ local function id_of(item)
 	return id and item:id()
 end
 
+local function valid_id(id)
+	return type(id) == "number" and id >= 1 and id <= 65534 and id % 1 == 0
+end
+
+local function valid_section(value)
+	return type(value) == "string" and value ~= ""
+end
+
+local function valid_load_count(value)
+	return type(value) == "number" and value == value
+		and value >= 1 and value <= MAX_LOAD and value % 1 == 0
+end
+
 local function is_type_marked(section)
 	return necessary_sections[section] == true
+end
+
+function get_necessary_load(item_or_section)
+	local section = section_of(item_or_section)
+	return section and necessary_loads[section] or nil
+end
+
+function has_necessary_load(item_or_section)
+	return get_necessary_load(item_or_section) ~= nil
 end
 
 -- A field of an id's Mags Reloaded record; nil without Mags.
@@ -167,17 +230,37 @@ function is_item_marked(id)
 end
 
 function is_necessary(item_or_section)
-	if is_item_marked(id_of(item_or_section)) then
-		return true
-	end
-	return is_type_marked(section_of(item_or_section))
+	return load_policy.is_protected(item_or_section, ui_inventory and ui_inventory.GUI)
 end
 
 function set_necessary(item_or_section, state)
 	local section = section_of(item_or_section)
-	if section then
+	if valid_section(section) then
 		necessary_sections[section] = state and true or nil
+		if state then
+			necessary_loads[section] = nil
+		end
 	end
+end
+
+function set_necessary_load(item_or_section, count)
+	local section = section_of(item_or_section)
+	if not valid_section(section) then
+		return false
+	end
+	if count == nil or count == false or count == 0 then
+		necessary_loads[section] = nil
+		return true
+	end
+	if type(count) ~= "number" or count ~= count or count < 0 then
+		return false
+	end
+	local normalized = math.min(MAX_LOAD, math.floor(count))
+	necessary_loads[section] = normalized >= 1 and normalized or nil
+	if normalized >= 1 then
+		necessary_sections[section] = nil
+	end
+	return true
 end
 
 local function is_magazine(section)
@@ -223,14 +306,6 @@ local function clear_stale_magazine_mark(id)
 	if mag_property(id, MAG_MARK_KEY) == true then
 		write_magazine_mark(id, false)
 	end
-end
-
-local function valid_id(id)
-	return type(id) == "number" and id >= 1 and id <= 65534 and id % 1 == 0
-end
-
-local function valid_section(value)
-	return type(value) == "string" and value ~= ""
 end
 
 -- Marks an id a carry hook captured, for example from a transaction.
@@ -285,8 +360,23 @@ end
 
 local function save_state(mdata)
 	mdata[SAVE_KEY] = necessary_sections
+	mdata[LOAD_SAVE_KEY] = necessary_loads
 	mdata[ITEM_SAVE_KEY] = necessary_ids
 	mdata[PARKED_SAVE_KEY] = parked
+end
+
+local function load_loads(loaded, marked_sections)
+	local loads = {}
+	if type(loaded) == "table" then
+		for section, count in pairs(loaded) do
+			if valid_section(section) and valid_load_count(count)
+				and not marked_sections[section]
+			then
+				loads[section] = count
+			end
+		end
+	end
+	return loads
 end
 
 local function load_item_ids(loaded)
@@ -337,6 +427,7 @@ local function load_state(mdata)
 			end
 		end
 	end
+	local loads = load_loads(mdata and mdata[LOAD_SAVE_KEY], sanitized)
 	local ids = load_item_ids(mdata and mdata[ITEM_SAVE_KEY])
 	local hosts = load_parked(mdata and mdata[PARKED_SAVE_KEY])
 
@@ -344,11 +435,14 @@ local function load_state(mdata)
 	-- marks. Swap only once the payload has been walked, so a bad payload
 	-- cannot leave the live marks half-cleared.
 	necessary_sections = sanitized
+	necessary_loads = loads
 	necessary_ids = ids
 	parked = hosts
 	pending_mags = {}
 	pending_returns = {}
+	registered_returns = {}
 	disassembling = {}
+	load_policy.scope_cache = nil
 end
 
 -- A stale id (missing, or reused by another section) and a part parked on a
@@ -481,6 +575,96 @@ local function is_device(section, class)
 		and true or false
 end
 
+-- Whether a section counts exact rounds/pieces via ammo_get_count().
+function load_policy.is_ammo_count(section, class)
+	return IsItem("ammo", section) or IsItem("grenade_ammo", section)
+		or load_policy.ammo_classes[class or SYS_GetParam(0, section, "class")] == true
+end
+
+-- Whether a section tracks multiple remaining uses per item.
+function load_policy.is_multiuse(section)
+	if IsItem("multiuse", section) then
+		return true
+	end
+	local max_uses = SYS_GetParam(2, section, "max_uses")
+	return SYS_GetParam(1, section, "use_condition") == true and type(max_uses) == "number" and max_uses > 1
+end
+
+function load_policy.unit_kind(section)
+	if load_policy.is_ammo_count(section) and not IsItem("grenade_ammo", section)
+		and SYS_GetParam(1, section, "is_component") ~= true
+	then
+		return "rounds"
+	end
+	return load_policy.is_multiuse(section) and "uses" or "items"
+end
+
+-- Consumable eligibility for Necessary Load. Covers food, drinks, mutant food,
+-- medicine/drugs, repair & cleaning kits, crafting/repair parts & materials,
+-- wear-out disassembly tools, ammo (by exact rounds), grenades/mines, fuel &
+-- matches, batteries and glowsticks. Gear, keepsakes, workshop toolkits,
+-- attachments, artefacts, magazines, backpacks, furniture and quest items stay
+-- excluded.
+function load_policy.can_set(obj)
+	local section = section_of(obj)
+	if not valid_section(section) or IsItem("quest", section) or IsItem("fake_ammo", section)
+		or load_policy.excluded[section] or KEEPSAKES[section]
+	then
+		return false
+	end
+	local class = SYS_GetParam(0, section, "class")
+	local kind = SYS_GetParam(0, section, "kind")
+	local use_action = SYS_GetParam(0, section, "use1_action_functor")
+	if IsItem("money", section) or IsItem("letter", section) or kind == "i_letter"
+		or IsItem("recipe", section) or IsItem("map", section)
+		or SYS_GetParam(0, section, "placeable_type") ~= nil
+		or SYS_GetParam(0, section, "placeable_section") ~= nil
+		or (item_device and item_device.device_npc_pda and item_device.device_npc_pda[section])
+		or in_list(ui_workshop and ui_workshop.workshop_toolkits, section)
+		or is_magazine(section) or SYS_GetParam(1, section, "is_psu") == true or is_scope_like(section)
+		or ENGINE_SLOTS[class] or ARTEFACT_CLASSES[class]
+		or load_policy.excluded_classes[class] or load_policy.excluded_actions[use_action]
+		or kind == "i_arty_cont"
+		or (itms_manager and itms_manager.itms_arty_container and itms_manager.itms_arty_container[section])
+	then
+		return false
+	end
+	local is_obj = type(obj) ~= "string" and type(obj) ~= "number" and obj ~= nil
+	if is_obj then
+		if IsWeapon(obj) or IsOutfit(obj) or IsHeadgear(obj) then
+			return false
+		end
+	elseif IsItem("outfit", section) or IsItem("helmet", section)
+		or IsItem("backpack", section) or IsItem("artefact", section)
+	then
+		return false
+	end
+
+	-- Glowsticks and batteries are consumable even though glowsticks use
+	-- item_device.bind (IsItem("device")) and batteries are II_ATTCH.
+	if string.find(section, "glowstick", 1, true)
+		or IsItem("battery", section) or string.find(section, "batteries", 1, true)
+	then
+		return true
+	end
+	if IsItem("device", section) or kind == "i_device" then
+		return false
+	end
+
+	return (load_policy.kinds[kind]
+		or load_policy.is_ammo_count(section, class)
+		or load_policy.grenade_classes[class]
+		or (is_obj and type(IsGrenade) == "function" and IsGrenade(obj))
+		or kind == "w_explosive" or use_action == "txr_mines.func_prox_plant"
+		or (class == "II_ANTIR" and (string.find(section, "^mine") or string.find(section, "^ied")))
+		or IsItem("disassemble", section) or IsItem("repair", section)
+		or SYS_GetParam(1, section, "repair_tool") == true
+		or IsItem("cook", section) or SYS_GetParam(1, section, "cooking_tool") == true
+		or IsItem("craft", section) or IsItem("part", section) or IsItem("upgrade", section)
+		or IsItem("consumable", section) or IsItem("multiuse", section) or class == "II_FOOD"
+		or load_policy.extra[section]) and true or false
+end
+
 local function can_mark_item(obj)
 	local parent = obj and obj:parent()
 	if not (parent and parent:id() == AC_ID) then
@@ -488,6 +672,10 @@ local function can_mark_item(obj)
 	end
 	local section = obj:section()
 	if IsItem("quest", section) then
+		return false
+	end
+	-- Consumables use Necessary Load instead of Mark Item Necessary.
+	if load_policy.can_set(obj) then
 		return false
 	end
 	local class = SYS_GetParam(0, section, "class")
@@ -516,9 +704,6 @@ local function can_mark_item(obj)
 	if in_list(ui_workshop and ui_workshop.workshop_toolkits, section) then
 		return true
 	end
-	if IsItem("disassemble", section) then
-		return true
-	end
 
 	-- Kinds whose id changes in normal use, offered with their carry hook.
 	if is_magazine(section) then
@@ -545,6 +730,196 @@ local function can_mark_item(obj)
 		return carry.backpacks
 	end
 	return false
+end
+
+-- Necessary Load keep-set calculation -----------------------------------------
+-- Exact unit count per object: rounds for ammo, remaining uses for multi-use
+-- consumables, and 1 for single-use items.
+
+function load_policy.item_units(obj, section)
+	if not obj then
+		return 0
+	end
+	section = section or obj:section()
+	local n
+	if load_policy.is_ammo_count(section) and obj.ammo_get_count then
+		n = obj:ammo_get_count()
+	elseif load_policy.is_multiuse(section) and obj.get_remaining_uses then
+		n = obj:get_remaining_uses()
+	end
+	return type(n) == "number" and n >= 0 and n or 1
+end
+
+function load_policy.is_actor_pinned(actor, obj, id)
+	if is_item_marked(id) then
+		return true
+	end
+	if not (actor and obj) then
+		return false
+	end
+	if actor.is_on_belt and actor:is_on_belt(obj) then
+		return true
+	end
+	if actor.item_in_slot then
+		for slot = 1, 13 do
+			local slotted = actor:item_in_slot(slot)
+			if slotted and slotted:id() == id then
+				return true
+			end
+		end
+	end
+	return false
+end
+
+function load_policy.collect_actor_items(section, gui, extra_ids)
+	local entries, seen = {}, {}
+	local gui_shown = gui and (not gui.IsShown or gui:IsShown())
+	local trade_offer = gui_shown and gui.mode == "trade" and gui.CC
+		and gui.CC.actor_trade and gui.CC.actor_trade.indx_id
+	local actor = db and db.actor
+
+	local function add(obj, id)
+		if seen[id] or (trade_offer and trade_offer[id] ~= nil) then
+			return
+		end
+		seen[id] = true
+		local cond = obj and obj.condition and obj:condition()
+		entries[#entries + 1] = {
+			id = id,
+			units = obj and load_policy.item_units(obj, section) or 1,
+			cond = type(cond) == "number" and cond or 1,
+			pinned = load_policy.is_actor_pinned(actor, obj, id),
+		}
+	end
+
+	if actor and actor.iterate_inventory then
+		actor:iterate_inventory(function(_, item)
+			if item and item:section() == section then
+				add(item, item:id())
+			end
+		end, actor)
+	end
+	if extra_ids then
+		for id, sec in pairs(extra_ids) do
+			if sec == section and not seen[id] then
+				add(level.object_by_id(id), id)
+			end
+		end
+	end
+	return entries
+end
+
+-- Picks the deterministic subset of actor items to keep to satisfy at least
+-- target exact units. Pinned (equipped/belted/item-marked) items count first.
+-- Among free items, takes the largest while below target, then the smallest
+-- single item >= remaining deficit (breaking ties by highest condition, then
+-- highest id). Invariant under removal of any non-kept item in any order.
+function load_policy.select_kept(entries, target)
+	local kept, pool, kept_units, pool_units = {}, {}, 0, 0
+	if type(target) ~= "number" or target <= 0 then
+		return kept
+	end
+	for i = 1, #entries do
+		local entry = entries[i]
+		if entry.units > 0 then
+			if entry.pinned then
+				kept[entry.id] = true
+				kept_units = kept_units + entry.units
+			else
+				pool[#pool + 1] = entry
+				pool_units = pool_units + entry.units
+			end
+		end
+	end
+	if kept_units >= target or #pool == 0 then
+		return kept
+	end
+	if kept_units + pool_units <= target then
+		for i = 1, #pool do
+			kept[pool[i].id] = true
+		end
+		return kept
+	end
+
+	table.sort(pool, function(a, b)
+		if a.units ~= b.units then return a.units > b.units end
+		if a.cond ~= b.cond then return a.cond > b.cond end
+		return a.id > b.id
+	end)
+
+	local lo = 1
+	while kept_units < target and lo <= #pool do
+		local deficit = target - kept_units
+		if pool[lo].units < deficit then
+			kept[pool[lo].id] = true
+			kept_units = kept_units + pool[lo].units
+			lo = lo + 1
+		else
+			local best = lo
+			for i = lo + 1, #pool do
+				if pool[i].units < deficit then break end
+				if pool[i].units < pool[best].units then best = i end
+			end
+			kept[pool[best].id] = true
+			break
+		end
+	end
+	return kept
+end
+
+function load_policy.kept_ids(section, gui, extra_ids)
+	local target = necessary_loads[section]
+	if not target then
+		return nil
+	end
+	local cache = extra_ids == nil and load_policy.scope_cache
+	if cache and cache[section] ~= nil then
+		return cache[section]
+	end
+	local computed = load_policy.select_kept(load_policy.collect_actor_items(section, gui, extra_ids), target)
+	if cache then
+		cache[section] = computed
+	end
+	return computed
+end
+
+function load_policy.carried_units(section, gui)
+	local entries, total = load_policy.collect_actor_items(section, gui), 0
+	for i = 1, #entries do
+		total = total + entries[i].units
+	end
+	return total
+end
+
+function load_policy.is_actor_owned(obj)
+	if not obj then
+		return false
+	end
+	if not obj.parent then
+		return true
+	end
+	local parent = obj:parent()
+	return parent ~= nil and parent:id() == AC_ID
+end
+
+function load_policy.is_kept_by_load(item, gui)
+	local id = id_of(item)
+	local obj = id and (type(item) == "number" and level.object_by_id(item) or item)
+	local section = obj and section_of(obj)
+	if not (section and necessary_loads[section] and load_policy.is_actor_owned(obj)) then
+		return false
+	end
+	local kept = load_policy.kept_ids(section, gui)
+	return kept ~= nil and kept[id] == true
+end
+
+function load_policy.is_protected(item_or_section, gui)
+	if not item_or_section then
+		return false
+	end
+	return is_item_marked(id_of(item_or_section))
+		or is_type_marked(section_of(item_or_section))
+		or (type(item_or_section) ~= "string" and load_policy.is_kept_by_load(item_or_section, gui))
 end
 
 -- Stack split -----------------------------------------------------------------
@@ -614,12 +989,51 @@ end
 -- equipment, belt and quick lists never stack.
 local REFILE_BAGS = {"actor_bag", "actor_trade_bag", "actor_trade", "npc_bag", "npc_trade_bag", "npc_trade"}
 
+local function cell_needs_refile(cc, ci, obj, id, section)
+	if not ci then
+		return true
+	end
+	if ci.ID ~= id or (ci.HasChild and ci:HasChild()) or (ci.childs and next(ci.childs) ~= nil) then
+		return true
+	end
+	if is_item_marked(id) then
+		return false
+	end
+	if cc.disable_stack or type(cc.FindSimilar) ~= "function" then
+		return false
+	end
+	local ids = cc.indx_sec and cc.indx_sec[section]
+	local old_idx = ids and ids[id]
+	local old_sec = ci.section
+	local old_id = ci.ID
+	if old_idx ~= nil then
+		ids[id] = nil
+	end
+	ci.section = nil
+	ci.ID = nil
+	local ok, other = pcall(cc.FindSimilar, cc, obj, section)
+	if old_idx ~= nil then
+		ids[id] = old_idx
+	end
+	ci.section = old_sec
+	ci.ID = old_id
+	if not ok then
+		error(other, 0)
+	end
+	return other ~= nil and other ~= false and other ~= ci
+end
+
 local function refile_in(cc, obj)
 	local id = obj:id()
-	if not (cc and not cc.manual and not cc.showcase and cc.indx_id and cc.indx_id[id]) then
+	local idx = cc and not cc.manual and not cc.showcase and cc.indx_id and cc.indx_id[id]
+	if not idx then
 		return false
 	end
 	local section = obj:section()
+	local ci = cc.cell and cc.cell[idx]
+	if not cell_needs_refile(cc, ci, obj, id, section) then
+		return true
+	end
 	cc:RemoveItem(obj, section)
 	cc:AddItem(obj, section)
 	return true
@@ -645,7 +1059,7 @@ local function refile_item(obj, bag)
 	end
 end
 
--- Context menu ----------------------------------------------------------------
+-- Context menu & Necessary Load dialog ----------------------------------------
 
 local function refresh_icons()
 	-- No argument requests only UpdateItems; mode 1 would also re-sort.
@@ -654,11 +1068,171 @@ local function refresh_icons()
 	end
 end
 
+function load_ui.format_text(id, value)
+	local text = game and game.translate_string and game.translate_string(id) or id
+	return (string.find(text, "%d", 1, true) or string.find(text, "%s", 1, true))
+		and string.format(text, value) or (text .. " (" .. tostring(value) .. ")")
+end
+
+function load_ui.item_display_name(section)
+	local name = ui_item and ui_item.get_sec_name and ui_item.get_sec_name(section)
+	if valid_section(name) then
+		return name
+	end
+	local inv_name = SYS_GetParam(0, section, "inv_name")
+	return valid_section(inv_name)
+		and (game and game.translate_string and game.translate_string(inv_name) or inv_name)
+		or section
+end
+
+function load_ui.sanitize_digits(text)
+	return string.sub(string.gsub(tostring(text or ""), "%D", ""), 1, 6)
+end
+
+local DIALOG_BUTTONS = {
+	{"btn_minus", "OnMinus"}, {"btn_plus", "OnPlus"},
+	{"btn_ok", "OnAccept"}, {"btn_clear", "OnClear"}, {"btn_cancel", "Close"},
+}
+
+function load_ui.ensure_dialog_class()
+	if load_ui.dialog_defined then
+		return UINecessaryLoad ~= nil
+	end
+	if type(class) ~= "function" or not CUIScriptWnd then
+		return false
+	end
+	load_ui.dialog_defined = true
+
+	class "UINecessaryLoad" (CUIScriptWnd)
+
+	function UINecessaryLoad:__init() super()
+		self.section, self.closing = nil, false
+		self:SetWndRect(Frect():set(0, 0, 1024, 768))
+		self:SetAutoDelete(true)
+
+		local xml = CScriptXmlInit()
+		xml:ParseFile("ui_necessary_items_load.xml")
+		self.dialog = xml:InitStatic("dialog", self)
+		xml:InitStatic("dialog:background", self.dialog)
+		self.title = xml:InitTextWnd("dialog:title", self.dialog)
+		self.item_name = xml:InitTextWnd("dialog:item_name", self.dialog)
+		self.hint = xml:InitTextWnd("dialog:hint", self.dialog)
+		self.input = xml:InitEditBox("dialog:input", self.dialog)
+		self:Register(self.input, "fld_input")
+		-- Do not hook EDIT_TEXT_COMMIT: X-Ray fires it on focus loss (e.g. clicking
+		-- -, +, Clear, or Cancel). Enter / Numpad Enter are handled in OnKeyboard.
+		for i = 1, #DIALOG_BUTTONS do
+			local name, handler = DIALOG_BUTTONS[i][1], DIALOG_BUTTONS[i][2]
+			self[name] = xml:Init3tButton("dialog:" .. name, self.dialog)
+			self:Register(self[name], name)
+			self:AddCallback(name, ui_events.BUTTON_CLICKED, self[handler], self)
+		end
+	end
+
+	function UINecessaryLoad:__finalize()
+		GUI = nil
+	end
+
+	function UINecessaryLoad:Open(section)
+		self.section, self.closing = section, false
+		local current = necessary_loads[section]
+		local carried = load_policy.carried_units(section, ui_inventory and ui_inventory.GUI)
+		self.item_name:SetText(load_ui.item_display_name(section))
+		self.hint:SetText(load_ui.format_text("st_necessary_items_load_hint_" .. load_policy.unit_kind(section), carried))
+		self.input:SetText(tostring(current or (carried > 0 and carried or 1)))
+		if self.btn_clear.Enable then self.btn_clear:Enable(current ~= nil) end
+		if not self:IsShown() then self:ShowDialog(true) end
+		if Register_UI then Register_UI("UINecessaryLoad", "zzzzzzzz_necessary_items") end
+		if self.input.CaptureFocus then self.input:CaptureFocus(true) end
+	end
+
+	function UINecessaryLoad:CurrentValue()
+		return tonumber(load_ui.sanitize_digits(self.input:GetText())) or 0
+	end
+
+	function UINecessaryLoad:Step(delta)
+		local shift = key_state and DIK_keys
+			and ((DIK_keys.DIK_LSHIFT and key_state(DIK_keys.DIK_LSHIFT) ~= 0)
+				or (DIK_keys.DIK_RSHIFT and key_state(DIK_keys.DIK_RSHIFT) ~= 0))
+		local value = math.max(0, math.min(MAX_LOAD, self:CurrentValue() + (shift and delta * 10 or delta)))
+		self.input:SetText(tostring(value))
+		if self.input.CaptureFocus then self.input:CaptureFocus(true) end
+	end
+
+	function UINecessaryLoad:OnMinus() self:Step(-1) end
+	function UINecessaryLoad:OnPlus() self:Step(1) end
+
+	function UINecessaryLoad:Apply(value)
+		if self.closing or not self.section then return end
+		set_necessary_load(self.section, value and value > 0 and value or nil)
+		self:Close()
+		refresh_icons()
+	end
+
+	function UINecessaryLoad:OnAccept() self:Apply(self:CurrentValue()) end
+	function UINecessaryLoad:OnClear() self:Apply(nil) end
+
+	function UINecessaryLoad:Update()
+		CUIScriptWnd.Update(self)
+		if not self:IsShown() then return end
+		local text = tostring(self.input:GetText() or "")
+		local clean = load_ui.sanitize_digits(text)
+		if clean ~= text then self.input:SetText(clean) end
+	end
+
+	function UINecessaryLoad:OnKeyboard(dik, keyboard_action)
+		if ui_events and keyboard_action == ui_events.WINDOW_KEY_PRESSED and DIK_keys then
+			if dik == DIK_keys.DIK_RETURN or dik == DIK_keys.DIK_NUMPADENTER then
+				self:OnAccept()
+				return true
+			elseif dik == DIK_keys.DIK_ESCAPE then
+				self:Close()
+				return true
+			end
+		end
+		return CUIScriptWnd.OnKeyboard(self, dik, keyboard_action)
+	end
+
+	function UINecessaryLoad:Close()
+		if self.closing then return end
+		self.closing = true
+		if self.input and self.input.CaptureFocus then self.input:CaptureFocus(false) end
+		if self:IsShown() then self:HideDialog() end
+		if Unregister_UI then Unregister_UI("UINecessaryLoad") end
+	end
+
+	return true
+end
+
+function load_ui.open_dialog(section)
+	if not (valid_section(section) and load_ui.ensure_dialog_class()) then
+		return false
+	end
+	-- Close the inventory context menu first so its post-action OnHide() does
+	-- not pop itself out from underneath this modal dialog in X-Ray's stack.
+	local props = ui_inventory and ui_inventory.GUI and ui_inventory.GUI.item_props
+	if props and props.IsShown and props:IsShown() then
+		if props.OnHide then props:OnHide() elseif props.HideDialog then props:HideDialog() end
+	end
+	GUI = GUI or UINecessaryLoad()
+	GUI:Open(section)
+	return true
+end
+
+function load_ui.on_gui_hide(name)
+	if name == "UIInventory" and GUI and GUI.IsShown and GUI:IsShown() then GUI:Close() end
+end
+
+function load_ui.on_net_destroy()
+	if GUI and GUI.IsShown and GUI:IsShown() then GUI:Close() end
+	GUI = nil
+end
+
 local function menu_precondition(_obj, _bag, mode)
 	return mode ~= "repair"
 end
 
--- The type entry reads and toggles the section only.
+-- The type entry reads and toggles the section only (and clears any Necessary Load).
 local function menu_name(obj)
 	return is_type_marked(section_of(obj)) and "st_necessary_items_unmark" or "st_necessary_items_mark"
 end
@@ -674,7 +1248,8 @@ local function item_menu_name(obj)
 end
 
 -- Unmark Item shows on any item-marked object wherever it is listed; Mark
--- Item only on an eligible item the actor holds whose type is not marked.
+-- Item only on an eligible non-consumable item the actor holds whose type is
+-- not marked.
 local function item_menu_precondition(obj, _bag, mode)
 	if mode == "repair" or not obj then
 		return false
@@ -694,10 +1269,26 @@ local function item_menu_action(obj, bag)
 	refresh_icons()
 end
 
+function load_ui.menu_name(obj)
+	local count = get_necessary_load(obj)
+	return count and load_ui.format_text("st_necessary_items_load_value", count) or "st_necessary_items_load"
+end
+
+-- Necessary Load replaces Mark Item on all consumables and remains clickable
+-- even when Mark Necessary is active (the two are mutually exclusive).
+function load_ui.menu_precondition(obj, _bag, mode)
+	return mode ~= "repair" and obj ~= nil and (has_necessary_load(obj:section()) or load_policy.can_set(obj))
+end
+
+function load_ui.menu_action(obj)
+	local section = section_of(obj)
+	if section then try("load dialog", load_ui.open_dialog, section) end
+end
+
 local function queue_menu_functor()
 	if rax_dynamic_custom_functor and rax_dynamic_custom_functor.add_functor then
 		-- SortingPlus queues Favorite and Junk before this late callback. Using
-		-- the same property system keeps the four entries adjacent.
+		-- the same property system keeps the Necessary Items entries adjacent.
 		rax_dynamic_custom_functor.add_functor(
 			"necessary_items_toggle",
 			menu_name,
@@ -709,6 +1300,12 @@ local function queue_menu_functor()
 			item_menu_name,
 			item_menu_precondition,
 			item_menu_action
+		)
+		rax_dynamic_custom_functor.add_functor(
+			"necessary_items_load",
+			load_ui.menu_name,
+			load_ui.menu_precondition,
+			load_ui.menu_action
 		)
 	end
 end
@@ -736,7 +1333,7 @@ end
 
 local function tab_state(section, id)
 	local mark = sorting_mark(section)
-	if is_type_marked(section) or is_item_marked(id) then
+	if is_type_marked(section) or has_necessary_load(section) or is_item_marked(id) then
 		return mark and (mark .. "_necessary") or "necessary"
 	end
 	return mark
@@ -751,24 +1348,43 @@ local function shows_stack_counter(cell, section)
 	return (IsItem("ammo", section) and not IsItem("grenade_ammo", section)) or cell:HasChild()
 end
 
--- Item UI Improvements can draw an artefact's condition at the cell's top right.
-local function condition_at_top_right(section)
+-- Item UI Improvements can draw an artefact's condition at the cell's top right,
+-- only for degradable items (empty artefact containers have kind i_arty_cont
+-- without condition).
+local function condition_at_top_right(obj, section)
 	local info = z_item_icon_info
 	local settings = info and info.settings and info.settings.cond_text
-	return settings and settings.enable and settings.alt_artefact_pos == 2
-		and info.arty_table and info.arty_table[SYS_GetParam(0, section, "kind", "na")]
+	if not (settings and settings.enable and settings.alt_artefact_pos == 2
+		and info.arty_table and info.arty_table[SYS_GetParam(0, section, "kind", "na")])
+	then
+		return false
+	end
+	if utils_item and utils_item.is_degradable then
+		return utils_item.is_degradable(obj, section) == true
+	end
+	return true
+end
+
+local function counter_clear_x(ratio)
+	local wide
+	if utils_xml.is_widescreen then
+		wide = utils_xml.is_widescreen()
+	else
+		wide = ratio < 0.99
+	end
+	return wide and TAB_PAST_COUNTER_X or TAB_PAST_COUNTER_X_43
 end
 
 -- RAX multiplies a layer's x by grid_size / 50 and the screen ratio, its y by
 -- grid_size / 50 alone and its width by the ratio alone. It centres the layer
 -- on x + w / 2, so x and y are the displayed top-left corner.
-local function tab_position(cell, section, item_width)
+local function tab_position(cell, obj, section, item_width)
 	local scale = cell.grid_size / 50
 
 	-- The condition readout takes an artefact's top right, and the stack counter
 	-- or the tier chevrons on the icon its top left, so the tab sits flush right
 	-- just below the readout.
-	if condition_at_top_right(section) then
+	if condition_at_top_right(obj, section) then
 		return item_width - TAB_WIDTH / scale, TAB_BELOW_READOUT_Y / scale
 	end
 
@@ -777,13 +1393,14 @@ local function tab_position(cell, section, item_width)
 	-- ready-magazine mark.
 	local x = item_width / 2 + (TAB_NUDGE - TAB_WIDTH / 2) / scale
 	if shows_stack_counter(cell, section) then
-		x = math.max(x, TAB_PAST_COUNTER_X / (utils_xml.screen_ratio() * scale))
+		local ratio = utils_xml.screen_ratio()
+		x = math.max(x, counter_clear_x(ratio) / (ratio * scale))
 	end
 	return math.max(0, math.min(x, item_width - TAB_WIDTH / scale)), 0
 end
 
 -- A cell's own object is its head, cell.ID; showcase cells have none.
-local function item_state_tab(cell, _obj, section)
+local function item_state_tab(cell, obj, section)
 	if not (cell and cell.container and TAB_BAGS[cell.container.ID]) then
 		return
 	end
@@ -793,7 +1410,7 @@ local function item_state_tab(cell, _obj, section)
 		return
 	end
 
-	local x, y = tab_position(cell, section, utils_xml.get_item_axis(section).w)
+	local x, y = tab_position(cell, obj, section, utils_xml.get_item_axis(section).w)
 	return {
 		texture = TAB_TEXTURE[state],
 		x = x,
@@ -823,25 +1440,61 @@ local function disable_favorite_put_all_protection()
 	end
 end
 
-local function is_protected_actor_source(gui, obj, bag)
-	if not (gui and is_necessary(obj)) then
-		return false
-	end
+function load_guard.is_actor_outgoing_bag(gui, bag)
+	if not gui then return false end
 	if gui.mode == "loot" then
-		return bag == "actor_bag" or bag == "actor_equ"
-			or bag == "actor_belt" or bag == "actor_quick"
+		return bag == "actor_bag" or bag == "actor_equ" or bag == "actor_belt" or bag == "actor_quick"
 	end
 	return gui.mode == "trade" and bag == "actor_trade_bag"
 end
 
+local function is_protected_actor_source(gui, obj, bag)
+	return load_guard.is_actor_outgoing_bag(gui, bag) and load_policy.is_protected(obj, gui)
+end
+
 local function run_scoped(scope, action, ...)
+	local was_open = move_depth.bulk > 0 or move_depth.stack > 0
 	move_depth[scope] = move_depth[scope] + 1
+	if not was_open then load_policy.scope_cache = {} end
 	local ok, result = pcall(action, ...)
 	move_depth[scope] = move_depth[scope] - 1
-	if not ok then
-		error(result, 0)
-	end
+	if move_depth.bulk == 0 and move_depth.stack == 0 then load_policy.scope_cache = nil end
+	if not ok then error(result, 0) end
 	return result
+end
+
+function load_guard.collect_cell_ids(cc, obj)
+	local obj_id = id_of(obj)
+	local ci = cc and obj_id and cc:GetCell_ID(obj_id)
+	if not ci then return nil, nil end
+	local ids, seen = {}, {}
+	for child_id in pairs(ci.childs or {}) do
+		seen[child_id] = true
+		ids[#ids + 1] = child_id
+	end
+	if ci.ID and not seen[ci.ID] then
+		ids[#ids + 1] = ci.ID
+	end
+	return ids, ci
+end
+
+function load_guard.drop_all(gui, obj, bag, drop_all_base)
+	local ids = load_guard.collect_cell_ids(gui.CC and gui.CC[bag], obj)
+	if not ids then return drop_all_base(gui, obj, bag) end
+	local kept, to_drop = load_policy.kept_ids(section_of(obj), gui) or {}, {}
+	for i = 1, #ids do
+		local id = ids[i]
+		local item = not kept[id] and not is_item_marked(id) and level.object_by_id(id)
+		if item and load_policy.is_actor_owned(item) then
+			to_drop[#to_drop + 1] = item
+		end
+	end
+	if #to_drop == 0 then return end
+	if #to_drop == #ids then return drop_all_base(gui, obj, bag) end
+	for i = 1, #to_drop - 1 do
+		db.actor:drop_item(to_drop[i])
+	end
+	gui:Action_Drop(to_drop[#to_drop], bag)
 end
 
 -- Drop All drops a stack's children directly, so an item-marked child that
@@ -874,7 +1527,12 @@ local function file_out_marked_children(gui, obj, bag)
 end
 
 local function actor_menu_before_move(flags, _npc_id, obj, _mode, _bag_id)
-	if move_depth.bulk > 0 and obj and is_necessary(obj) then
+	if not obj then
+		return
+	end
+	if (move_depth.bulk > 0 or (move_depth.stack > 0 and load_guard.stack_outgoing))
+		and load_policy.is_protected(obj, ui_inventory and ui_inventory.GUI)
+	then
 		-- Never restore ret_value: another callback may already have vetoed it.
 		flags.ret_value = false
 	end
@@ -902,24 +1560,38 @@ local function guard_inventory_screen()
 		return action_move_base(self, obj, bag)
 	end
 
-	-- A UI stack contains one section, so one representative guards the type.
-	-- Its children each go through Action_Move, which keeps an item-marked one
-	-- back from an actor stack while the stack scope is open.
+	-- A UI stack contains one section, so a type mark or marked head blocks the
+	-- stack directly. For Necessary Load or item-marked children, each item
+	-- goes through Action_Move while the stack scope is open, keeping the
+	-- protected ones and moving any excess.
 	local move_all_base = inventory.Action_Move_All
 	function inventory:Action_Move_All(obj, bag)
-		if is_protected_actor_source(self, obj, bag) then
+		local outgoing = load_guard.is_actor_outgoing_bag(self, bag)
+		if outgoing and (is_type_marked(section_of(obj)) or is_item_marked(id_of(obj))) then
 			return
 		end
-		return run_scoped("stack", move_all_base, self, obj, bag)
+		local prev_outgoing = load_guard.stack_outgoing
+		load_guard.stack_outgoing = outgoing
+		local ok, result = pcall(run_scoped, "stack", move_all_base, self, obj, bag)
+		load_guard.stack_outgoing = prev_outgoing
+		if not ok then
+			error(result, 0)
+		end
+		return result
 	end
 
 	local drop_all_base = inventory.Action_Drop_All
 	function inventory:Action_Drop_All(obj, bag)
 		if bag == "actor_bag" then
-			if is_necessary(obj) then
+			local resolved = self.CheckItem and self:CheckItem(obj, "Action_Drop_All") or obj
+			local section = section_of(resolved)
+			if is_type_marked(section) or is_item_marked(id_of(resolved)) then
 				return
 			end
-			local ok, clear = try("Drop All re-file", file_out_marked_children, self, obj, bag)
+			if has_necessary_load(section) then
+				return load_guard.drop_all(self, resolved, bag, drop_all_base)
+			end
+			local ok, clear = try("Drop All re-file", file_out_marked_children, self, resolved, bag)
 			if not (ok and clear) then
 				return
 			end
@@ -946,15 +1618,79 @@ local function guard_companion_give_all()
 
 		-- Mode 3 is used only by Give All and its carry-weight check.
 		if mode == 3 and source_id == AC_ID then
+			local load_sections = {}
 			for id, section in pairs(items) do
 				if is_type_marked(section) or is_item_marked(id) then
 					items[id] = nil
+				elseif necessary_loads[section] then
+					load_sections[section] = true
+				end
+			end
+			for section in pairs(load_sections) do
+				local kept = load_policy.kept_ids(section, nil, items)
+				if kept then
+					for id in pairs(kept) do
+						items[id] = nil
+					end
 				end
 			end
 		end
 
 		return items
 	end
+end
+
+function load_guard.fast_transfer(gui, resolved_bag, raw_bag, raw_idx, obj, move_items_fast_base)
+	local kept = load_policy.kept_ids(obj:section(), gui) or {}
+	local ids, ci = load_guard.collect_cell_ids(gui.CC and gui.CC[resolved_bag], obj)
+	local stacked = ci ~= nil and ((ci.HasChild and ci:HasChild()) or (ci.childs and next(ci.childs) ~= nil))
+	if not stacked then
+		if not kept[obj:id()] then return move_items_fast_base(raw_bag, raw_idx) end
+		return
+	end
+
+	local excess = {}
+	for i = 1, #ids do
+		local id = ids[i]
+		local item_obj = not kept[id] and not is_item_marked(id) and level.object_by_id(id)
+		if item_obj and load_policy.is_actor_owned(item_obj) then
+			excess[#excess + 1] = id
+		end
+	end
+	if #excess == 0 then return end
+	if #excess == #ids then return move_items_fast_base(raw_bag, raw_idx) end
+
+	local start_mode, cursor, total = gui.mode, 1, #excess
+	CreateTimeEvent("necessary_items", "fast_transfer_" .. tostring(obj:id()), 0, function()
+		if not gui or gui.mode ~= start_mode or (gui.IsShown and not gui:IsShown()) then
+			return true
+		end
+		local bag_cc = gui.CC and gui.CC[resolved_bag]
+		local prev_outgoing = load_guard.stack_outgoing
+		load_guard.stack_outgoing = true
+		local ok, done = pcall(run_scoped, "stack", function()
+			for _ = 1, FAST_TRANSFER_BATCH do
+				if cursor > total then return true end
+				local item_id = excess[cursor]
+				cursor = cursor + 1
+				local in_bag = not (bag_cc and bag_cc.indx_id) or bag_cc.indx_id[item_id] ~= nil
+				local item_obj = in_bag and level.object_by_id(item_id) or nil
+				if item_obj and load_policy.is_actor_owned(item_obj)
+					and not load_policy.is_protected(item_obj, gui)
+					and (not gui.Cond_Move or gui:Cond_Move(item_obj, resolved_bag))
+				then
+					gui:Action_Move(item_obj, resolved_bag)
+				end
+			end
+			return cursor > total
+		end)
+		load_guard.stack_outgoing = prev_outgoing
+		if not ok then
+			log_once("fast_transfer_load", "Fast Transfer load batch failed: " .. tostring(done))
+			return true
+		end
+		return done
+	end)
 end
 
 local function guard_fast_transfer()
@@ -967,11 +1703,30 @@ local function guard_fast_transfer()
 		local gui = ui_inventory.GUI
 		local container = gui and gui.CC and gui.CC[bag]
 		local obj = container and container:GetObj(idx)
+		if not obj then
+			return move_items_fast_base(bag, idx)
+		end
+
+		local resolved_bag = bag
+		if gui and type(gui.Picker_Ownership) == "function" then
+			local owned_bag = gui:Picker_Ownership(bag, idx, obj)
+			if owned_bag then
+				resolved_bag = owned_bag
+			end
+		end
+		if not load_guard.is_actor_outgoing_bag(gui, resolved_bag) then
+			return move_items_fast_base(bag, idx)
+		end
 
 		-- Shift-hover schedules raw Action_Move calls after this function returns,
-		-- so reject a protected actor stack before it enters that queue.
-		if is_protected_actor_source(gui, obj, bag) then
+		-- so reject a protected actor stack (or batch only the excess under a
+		-- Necessary Load) before it enters that queue.
+		local section = obj:section()
+		if is_type_marked(section) or is_item_marked(obj:id()) then
 			return
+		end
+		if has_necessary_load(section) then
+			return load_guard.fast_transfer(gui, resolved_bag, bag, idx, obj, move_items_fast_base)
 		end
 
 		return move_items_fast_base(bag, idx)
@@ -1045,7 +1800,8 @@ local function guard_autostack()
 	function autostack.IsItem(kind, section, ...)
 		local result = IsItem(kind, section, ...)
 		if result and kind == "multiuse"
-			and (is_type_marked(section) or holds_partial_mark(section, false))
+			and (is_type_marked(section) or has_necessary_load(section)
+				or holds_partial_mark(section, false))
 		then
 			return false
 		end
@@ -1452,12 +2208,19 @@ end
 -- "sil" or "gl"). A GAMMA scope swaps the gun for a clone, which takes the
 -- gun's parks along; an engine addon only switches the gun's addon flag.
 
-local function expect_return(section, ms)
-	pending_returns[#pending_returns + 1] = {section = section, deadline = time_global() + ms}
+local function expect_return(section, ms, owner)
+	pending_returns[#pending_returns + 1] = {
+		section = section,
+		deadline = time_global() + ms,
+		owner = owner,
+	}
 end
 
 -- The first object of an expected section the actor takes in time gets the
--- mark; expired expectations are dropped.
+-- mark; expired expectations are dropped. Non-actor expectations (e.g. a part
+-- detached or disassembled inside a stash or body) are matched via
+-- server_object_on_register once parent_id is assigned, never by an unrelated
+-- actor pickup.
 local function take_returned_part(obj)
 	local now, id, section = time_global(), obj:id(), obj:section()
 	local taken = necessary_ids[id] ~= nil
@@ -1465,7 +2228,7 @@ local function take_returned_part(obj)
 	for i = 1, #pending_returns do
 		local entry = pending_returns[i]
 		if now <= entry.deadline then
-			if not taken and entry.section == section then
+			if not taken and (entry.owner == nil or entry.owner == AC_ID) and entry.section == section then
 				taken = mark_id(id, section)
 			else
 				kept[#kept + 1] = entry
@@ -1478,6 +2241,78 @@ end
 local function on_item_take(obj)
 	if pending_returns[1] and obj and not try("returned part carry", take_returned_part, obj) then
 		pending_returns = {}
+	end
+end
+
+local function prune_pending_returns(now, marked_any)
+	local kept = {}
+	for i = 1, #pending_returns do
+		local entry = pending_returns[i]
+		if entry and now <= entry.deadline then
+			kept[#kept + 1] = entry
+		end
+	end
+	pending_returns = kept
+	if marked_any then
+		local gui = ui_inventory and ui_inventory.GUI
+		if gui and gui.IsShown and gui:IsShown() then
+			refresh_icons()
+		end
+	end
+end
+
+local function settle_registered_returns()
+	local queue = registered_returns
+	registered_returns = {}
+	if not (queue[1] and pending_returns[1]) then
+		return
+	end
+	local now, marked_any = time_global(), false
+	for q = 1, #queue do
+		local item = queue[q]
+		local se_obj = alife_object(item.id)
+		local owner = se_obj and se_obj.parent_id
+		if owner and owner ~= AC_ID and necessary_ids[item.id] == nil then
+			for i = 1, #pending_returns do
+				local entry = pending_returns[i]
+				if entry and entry.owner == owner and entry.section == item.section and item.at <= entry.deadline then
+					if mark_id(item.id, item.section) then
+						pending_returns[i] = false
+						marked_any = true
+					end
+					break
+				end
+			end
+		end
+	end
+	prune_pending_returns(now, marked_any)
+end
+
+local function poll_registered_returns()
+	if not try("returned part carry", settle_registered_returns) then
+		registered_returns = {}
+		pending_returns = {}
+	end
+	return true
+end
+
+local function queue_registered_return(se_obj)
+	local id = se_obj.id
+	if type(id) ~= "number" then
+		return
+	end
+	local section = se_obj:section_name()
+	if not section then
+		return
+	end
+	local now = time_global()
+	for i = 1, #pending_returns do
+		local entry = pending_returns[i]
+		if entry.owner and entry.owner ~= AC_ID and now <= entry.deadline and entry.section == section then
+			registered_returns[#registered_returns + 1] = {id = id, section = section, at = now}
+			CreateTimeEvent("necessary_items", "returned_parts", 0, poll_registered_returns)
+			return
+		end
 	end
 end
 
@@ -1570,37 +2405,53 @@ local function settle_detach(t, c, first)
 		return
 	end
 	if not mark_created(t, first, c.want, c.owner) and host_id == c.host_id then
-		expect_return(c.want, DEFERRED_MS)
+		expect_return(c.want, DEFERRED_MS, c.owner)
 	end
 	park(host_id, c.slot, nil)
 end
 
 -- The silencer key works on the lowered gun through the engine directly, and
 -- names the gun only in its own locals, so every slotted gun that takes a
--- silencer is read; the part it would attach is picked the way it picks it.
+-- silencer is read (including slot 5 pistols from Knife Pistol in Binocular
+-- Slot); the part it would attach is picked the way it picks it.
+local TOGGLE_SLOTS = {1, 2, 3, 5}
+
 local function toggle_context()
 	local actor = db.actor
-	local hosts = {}
-	for i = 1, 3 do
-		local gun = actor and actor:item_in_slot(i)
-		if gun and IsWeapon(gun) and gun:weapon_silencer_status() == 2 then
-			local host_id = gun:id()
-			local section = utils_item.get_param(gun:section(), host_id, "silencer_name", "string")
-			local part = section and actor:object(section)
-			local marked = part and necessary_ids[part:id()] ~= nil
-			local want = parked_slot(host_id, "sil")
-			if marked or want then
-				hosts[#hosts + 1] = {
-					host_id = host_id,
-					slot = "sil",
-					section = section,
-					marked = marked,
-					want = want,
-					owner = AC_ID,
-					was = engine_attached(host_id, "sil"),
-				}
-			end
+	if not actor then
+		return nil
+	end
+	local hosts, seen = {}, {}
+	local function scan(gun)
+		if not (gun and IsWeapon(gun) and gun:weapon_silencer_status() == 2) then
+			return
 		end
+		local host_id = gun:id()
+		if seen[host_id] then
+			return
+		end
+		seen[host_id] = true
+		local section = utils_item.get_param(gun:section(), host_id, "silencer_name", "string")
+		local part = section and actor:object(section)
+		local marked = part and necessary_ids[part:id()] ~= nil
+		local want = parked_slot(host_id, "sil")
+		if marked or want then
+			hosts[#hosts + 1] = {
+				host_id = host_id,
+				slot = "sil",
+				section = section,
+				marked = marked,
+				want = want,
+				owner = AC_ID,
+				was = engine_attached(host_id, "sil"),
+			}
+		end
+	end
+	for i = 1, #TOGGLE_SLOTS do
+		scan(actor:item_in_slot(TOGGLE_SLOTS[i]))
+	end
+	if actor.active_item then
+		scan(actor:active_item())
 	end
 	return hosts[1] and hosts or nil
 end
@@ -1616,13 +2467,63 @@ local function settle_toggle(t, c, first)
 	end
 end
 
+local function has_pending_scope(owner)
+	if not (owner and pending_returns[1]) then
+		return false
+	end
+	local now = time_global()
+	for i = 1, #pending_returns do
+		local entry = pending_returns[i]
+		if entry.owner == owner and now <= entry.deadline and is_scope_like(entry.section) then
+			return true
+		end
+	end
+	return false
+end
+
 -- A marked 3DSS dummy hands its mark to the scope it turns into, which
--- bind_dummy gives the actor.
+-- bind_dummy gives the actor. When a disassembled weapon in a stash or corpse
+-- spawns an unmarked dummy, the pending return on that container also carries
+-- across bind_dummy's replacement onto the actor.
 local function dummy_context(dummy)
 	local id = dummy and dummy:id()
-	if id and necessary_ids[id] then
-		return {section = dummy:section()}
+	if not id then
+		return nil
 	end
+	local section = dummy:section()
+	if necessary_ids[id] then
+		return {section = section, marked = true}
+	end
+	local se_dummy = alife_object(id)
+	local owner = se_dummy and se_dummy.parent_id
+	if owner == nil then
+		local parent = dummy:parent()
+		owner = parent and parent:id()
+	end
+	if owner and owner ~= AC_ID and has_pending_scope(owner) then
+		return {section = section, owner = owner}
+	end
+end
+
+local function settle_dummy(t, c, first)
+	if c.marked then
+		mark_created(t, first, c.section, AC_ID)
+		return
+	end
+	local created = created_part(t, first, c.section, AC_ID)
+	if not (created and pending_returns[1] and necessary_ids[created.id] == nil) then
+		return
+	end
+	local now, taken = time_global(), false
+	for i = 1, #pending_returns do
+		local entry = pending_returns[i]
+		if entry and entry.owner == c.owner and entry.section == created.section and now <= entry.deadline then
+			taken = mark_id(created.id, created.section)
+			if taken then pending_returns[i] = false end
+			break
+		end
+	end
+	prune_pending_returns(now, taken)
 end
 
 -- A check for drop_stale_item_marks: a GAMMA scope stays parked only on a
@@ -1675,7 +2576,7 @@ local function install_scope_carry()
 		if type(switch.bind_dummy) ~= "function" then
 			error("3DSS magnifier_switch has no bind_dummy", 0)
 		end
-		wrap_carry(switch, "bind_dummy", "3DSS dummy carry", dummy_context, settle_given, true)
+		wrap_carry(switch, "bind_dummy", "3DSS dummy carry", dummy_context, settle_dummy, true)
 	end
 	return true
 end
@@ -1717,22 +2618,25 @@ end
 local function note_disassembly(gun)
 	local parent = gun and gun:parent()
 	local id = gun and gun:id()
-	if parent and parent:id() == AC_ID and parked[id] then
-		disassembling[id] = time_global() + DEFERRED_MS
+	if parent and parked[id] then
+		disassembling[id] = {
+			deadline = time_global() + DEFERRED_MS,
+			owner = parent:id(),
+		}
 	end
 end
 
 -- The attachment slots only: a side saddle comes back through its own carry.
 local function expect_disassembled_parts(id)
-	local release_by = disassembling[id]
+	local pending = disassembling[id]
 	disassembling[id] = nil
-	if time_global() > release_by then
+	if not pending or time_global() > pending.deadline then
 		return
 	end
 	for _, slot in pairs(ENGINE_SLOTS) do
 		local section = parked_slot(id, slot)
 		if section then
-			expect_return(section, DISASSEMBLY_MS)
+			expect_return(section, DISASSEMBLY_MS, pending.owner)
 		end
 	end
 end
@@ -1843,9 +2747,15 @@ end
 -- the id's marks, so the next object that reuses the id carries none. Handlers
 -- here run unprotected, so anything beyond plain table work runs in pcall.
 local function on_object_register(se_obj)
-	if txn and se_obj then
+	if not se_obj then
+		return
+	end
+	if txn then
 		local ok, section = pcall(se_obj.section_name, se_obj)
 		txn.created[#txn.created + 1] = {id = se_obj.id, section = ok and section or nil}
+	end
+	if pending_returns[1] then
+		try("returned part carry", queue_registered_return, se_obj)
 	end
 end
 
@@ -1892,6 +2802,8 @@ function on_game_start()
 	RegisterScriptCallback("actor_on_first_update", actor_first_update)
 	RegisterScriptCallback("on_option_change", queue_menu_functor)
 	RegisterScriptCallback("actor_on_item_take", on_item_take)
+	RegisterScriptCallback("GUI_on_hide", load_ui.on_gui_hide)
+	RegisterScriptCallback("actor_on_net_destroy", load_ui.on_net_destroy)
 	carry.server = install_server_callbacks()
 
 	carry.weapon_clone = install("weapon clone carry", install_clone_carry)
@@ -1913,7 +2825,7 @@ function on_game_start()
 	carry.containers = install("artefact container carry", install_container_carry)
 	install("item tabs", register_item_tab)
 
-	printf("[Necessary Items] installed | build=%s | section and item marks and bulk guards active", BUILD)
+	printf("[Necessary Items] installed | build=%s | section, load and item marks and bulk guards active", BUILD)
 end
 
 -- File-scope carry wraps ------------------------------------------------------

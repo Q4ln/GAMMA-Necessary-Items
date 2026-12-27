@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<w>
+	<dialog x="352" y="286" width="320" height="196" stretch="1">
+		<background x="0" y="0" width="320" height="196" stretch="1">
+			<texture>ui_inGame2_message_box</texture>
+		</background>
+
+		<title x="24" y="20" width="272" height="24">
+			<text font="graffiti22" r="224" g="211" b="174" align="c" vert_align="c">st_necessary_items_load_title</text>
+		</title>
+
+		<item_name x="24" y="48" width="272" height="20">
+			<text font="letterica18" r="238" g="238" b="238" align="c" vert_align="c"/>
+		</item_name>
+
+		<hint x="24" y="70" width="272" height="18">
+			<text font="letterica16" r="185" g="185" b="175" align="c" vert_align="c"/>
+		</hint>
+
+		<btn_minus x="66" y="96" width="30" height="28" stretch="1" check_mode="0">
+			<text font="graffiti22" align="c" vert_align="c">-</text>
+			<texture>ui_button_ordinary</texture>
+			<text_color><e color="ui_6"/><t color="ui_white"/><d color="ui_5"/><h color="ui_white"/></text_color>
+		</btn_minus>
+
+		<input x="102" y="96" width="116" height="28" stretch="1">
+			<text x="5" font="letterica18" r="238" g="238" b="228" align="c" vert_align="c"/>
+			<texture>ui_inGame2_edit_box_2</texture>
+		</input>
+
+		<btn_plus x="224" y="96" width="30" height="28" stretch="1" check_mode="0">
+			<text font="graffiti22" align="c" vert_align="c">+</text>
+			<texture>ui_button_ordinary</texture>
+			<text_color><e color="ui_6"/><t color="ui_white"/><d color="ui_5"/><h color="ui_white"/></text_color>
+		</btn_plus>
+
+		<btn_ok x="26" y="142" width="84" height="28" stretch="1" check_mode="0">
+			<text font="letterica18" align="c" vert_align="c">st_necessary_items_load_ok</text>
+			<texture>ui_button_ordinary</texture>
+			<text_color><e color="ui_6"/><t color="ui_white"/><d color="ui_5"/><h color="ui_white"/></text_color>
+		</btn_ok>
+
+		<btn_clear x="118" y="142" width="84" height="28" stretch="1" check_mode="0">
+			<text font="letterica18" align="c" vert_align="c">st_necessary_items_load_clear</text>
+			<texture>ui_button_ordinary</texture>
+			<text_color><e color="ui_6"/><t color="ui_white"/><d color="ui_5"/><h color="ui_white"/></text_color>
+		</btn_clear>
+
+		<btn_cancel x="210" y="142" width="84" height="28" stretch="1" check_mode="0">
+			<text font="letterica18" align="c" vert_align="c">st_necessary_items_load_cancel</text>
+			<texture>ui_button_ordinary</texture>
+			<text_color><e color="ui_6"/><t color="ui_white"/><d color="ui_5"/><h color="ui_white"/></text_color>
+		</btn_cancel>
+	</dialog>
+</w>

@@ -12,4 +12,31 @@
 	<string id="st_necessary_items_unmark_item">
 		<text>Unmark Item Necessary</text>
 	</string>
+	<string id="st_necessary_items_load">
+		<text>Necessary Load</text>
+	</string>
+	<string id="st_necessary_items_load_value">
+		<text>Necessary Load (%d)</text>
+	</string>
+	<string id="st_necessary_items_load_title">
+		<text>Necessary Load</text>
+	</string>
+	<string id="st_necessary_items_load_hint_items">
+		<text>Keep at least (items, carried: %d)</text>
+	</string>
+	<string id="st_necessary_items_load_hint_uses">
+		<text>Keep at least (uses, carried: %d)</text>
+	</string>
+	<string id="st_necessary_items_load_hint_rounds">
+		<text>Keep at least (rounds, carried: %d)</text>
+	</string>
+	<string id="st_necessary_items_load_ok">
+		<text>Set</text>
+	</string>
+	<string id="st_necessary_items_load_clear">
+		<text>Clear</text>
+	</string>
+	<string id="st_necessary_items_load_cancel">
+		<text>Cancel</text>
+	</string>
 </string_table>
